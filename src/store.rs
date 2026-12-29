@@ -75,6 +75,66 @@ pub struct StoredMessage {
     pub played_by: Vec<String>,
 }
 
+impl StoredMessage {
+    // A catch-up snapshot may predate edits, retractions and receipts already seen live.
+    fn merge_history(&mut self, previous: Self) {
+        self.unsent |= previous.unsent;
+        self.timestamp_ns = self.timestamp_ns.or(previous.timestamp_ns);
+        self.verified = self.verified.or(previous.verified);
+        self.is_from_me |= previous.is_from_me;
+        if self.attachments.is_empty() {
+            self.attachments = previous.attachments;
+        }
+        self.reply_to_guid = self.reply_to_guid.take().or(previous.reply_to_guid);
+        self.subject = self.subject.take().or(previous.subject);
+        self.effect_id = self.effect_id.take().or(previous.effect_id);
+        self.is_audio_message |= previous.is_audio_message;
+        if self.text.is_none() {
+            self.text = previous.text;
+        }
+        let incoming = std::mem::replace(&mut self.edits, previous.edits);
+        for edit in incoming {
+            self.record_edit(edit);
+        }
+        if let Some(last) = self.edits.last() {
+            self.text = Some(last.text.clone());
+        }
+        merge_unique(&mut self.reactions, previous.reactions);
+        merge_unique(&mut self.delivered_by, previous.delivered_by);
+        merge_unique(&mut self.read_by, previous.read_by);
+        merge_unique(&mut self.played_by, previous.played_by);
+    }
+
+    fn record_edit(&mut self, edit: StoredEdit) -> bool {
+        // Without a timestamp, A -> B -> A can be a legitimate change back to A.
+        let duplicate = if edit.timestamp_ns.is_some() {
+            self.edits.contains(&edit)
+        } else {
+            self.edits.last() == Some(&edit)
+        };
+        if self.unsent || duplicate {
+            return false;
+        }
+        let index = edit.timestamp_ns.and_then(|ts| {
+            self.edits.iter().position(|old| old.timestamp_ns.is_some_and(|t| t > ts))
+        }).unwrap_or(self.edits.len());
+        if index == self.edits.len() {
+            self.text = Some(edit.text.clone());
+        }
+        self.edits.insert(index, edit);
+        true
+    }
+}
+
+fn merge_unique<T: PartialEq>(current: &mut Vec<T>, mut previous: Vec<T>) {
+    for item in current.drain(..) {
+        if !previous.contains(&item) {
+            previous.push(item);
+        }
+    }
+    *current = previous;
+}
+
 /// Conversation / chat thread state persisted in [`LocalStore`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredConversation {
@@ -145,6 +205,9 @@ struct StoreData {
     schema_version: u32,
     conversations: BTreeMap<String, StoredConversation>,
     messages: BTreeMap<String, StoredMessage>,
+    // Keep early events out of conversation lists and unread counts until the original arrives.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, StoredMessage>,
     /// Per-zone CloudKit sync tokens (zone name -> base64 token bytes).
     sync_tokens_b64: BTreeMap<String, String>,
     /// Cached peer devices keyed by participant URI.
@@ -168,6 +231,7 @@ impl Default for StoreData {
             schema_version: STORE_SCHEMA_VERSION,
             conversations: BTreeMap::new(),
             messages: BTreeMap::new(),
+            pending: BTreeMap::new(),
             sync_tokens_b64: BTreeMap::new(),
             peer_devices: BTreeMap::new(),
             messenger_state: None,
@@ -243,9 +307,16 @@ impl LocalStore {
     /// Insert or update a message (deduplicated by `guid`). Returns `true` if
     /// this was a new message GUID, `false` if it updated/deduplicated an
     /// existing one.
-    pub fn upsert_message(&mut self, msg: StoredMessage) -> bool {
+    pub fn upsert_message(&mut self, mut msg: StoredMessage) -> bool {
         let guid = msg.guid.to_uppercase();
-        let is_new = !self.data.messages.contains_key(&guid);
+        let previous = self.data.messages.remove(&guid);
+        let is_new = previous.is_none();
+        if let Some(old) = previous.or_else(|| self.data.pending.remove(&guid)) {
+            msg.merge_history(old);
+        }
+        if msg.unsent {
+            msg.text = None;
+        }
         let chat_id = msg.chat_id.clone();
         let ts = msg.timestamp_ns;
         let is_from_me = msg.is_from_me;
@@ -270,10 +341,17 @@ impl LocalStore {
         if is_new && !is_from_me {
             conv.unread_count = conv.unread_count.saturating_add(1);
         }
-        let mut stored = msg;
-        stored.guid = guid.clone();
-        self.data.messages.insert(guid, stored);
+        msg.guid = guid.clone();
+        self.data.messages.insert(guid, msg);
         is_new
+    }
+
+    fn update_target(&mut self, guid: &str) -> &mut StoredMessage {
+        let key = guid.to_uppercase();
+        if let Some(message) = self.data.messages.get_mut(&key) {
+            return message;
+        }
+        self.data.pending.entry(key).or_default()
     }
 
     /// Apply an incoming [`ReceivedEvent`] from [`Messenger::poll_messages`]
@@ -339,40 +417,33 @@ impl LocalStore {
                 true
             }
             ReceivedEvent::Reaction { payload, meta } => {
-                let key = payload.target_guid.to_uppercase();
-                if let Some(m) = self.data.messages.get_mut(&key) {
-                    m.reactions.push(StoredReaction {
-                        sender: meta.sender.clone(),
-                        reaction_label: format!("{:?}", payload.reaction),
-                        part_index: payload.target_part.unwrap_or(0),
-                        removed: !payload.enable,
-                        timestamp_ns: meta.timestamp_ns,
-                    });
-                    return true;
+                let m = self.update_target(&payload.target_guid);
+                let reaction = StoredReaction {
+                    sender: meta.sender.clone(),
+                    reaction_label: format!("{:?}", payload.reaction),
+                    part_index: payload.target_part.unwrap_or(0),
+                    removed: !payload.enable,
+                    timestamp_ns: meta.timestamp_ns,
+                };
+                if m.unsent || m.reactions.last() == Some(&reaction) {
+                    return false;
                 }
-                false
+                m.reactions.push(reaction);
+                true
             }
             ReceivedEvent::Edit { payload, meta } => {
-                let key = payload.target_guid.to_uppercase();
-                if let Some(m) = self.data.messages.get_mut(&key) {
-                    m.text = Some(payload.new_text.clone());
-                    m.edits.push(StoredEdit {
-                        text: payload.new_text.clone(),
-                        part_index: payload.part_index,
-                        timestamp_ns: meta.timestamp_ns,
-                    });
-                    return true;
-                }
-                false
+                self.update_target(&payload.target_guid).record_edit(StoredEdit {
+                    text: payload.new_text.clone(),
+                    part_index: payload.part_index,
+                    timestamp_ns: meta.timestamp_ns,
+                })
             }
             ReceivedEvent::Unsend { payload, .. } => {
-                let key = payload.target_guid.to_uppercase();
-                if let Some(m) = self.data.messages.get_mut(&key) {
-                    m.unsent = true;
-                    m.text = None;
-                    return true;
-                }
-                false
+                let m = self.update_target(&payload.target_guid);
+                let changed = !m.unsent;
+                m.unsent = true;
+                m.text = None;
+                changed
             }
             ReceivedEvent::Rename { payload, meta } => {
                 let chat_id = payload
@@ -433,41 +504,21 @@ impl LocalStore {
                 conv.group_version = Some(payload.group_version);
                 true
             }
-            ReceivedEvent::Delivered { uuid, sender, .. } => {
-                if let Some(u) = uuid {
-                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
-                        let who = sender.clone().unwrap_or_else(|| "peer".into());
-                        if !m.delivered_by.contains(&who) {
-                            m.delivered_by.push(who);
-                        }
-                        return true;
-                    }
+            ReceivedEvent::Delivered { uuid: Some(id), sender, .. }
+            | ReceivedEvent::Read { uuid: Some(id), sender, .. }
+            | ReceivedEvent::Played { uuid: Some(id), sender, .. } => {
+                let m = self.update_target(id);
+                let recipients = match event {
+                    ReceivedEvent::Delivered { .. } => &mut m.delivered_by,
+                    ReceivedEvent::Read { .. } => &mut m.read_by,
+                    _ => &mut m.played_by,
+                };
+                let who = sender.clone().unwrap_or_else(|| "peer".into());
+                if recipients.contains(&who) {
+                    return false;
                 }
-                false
-            }
-            ReceivedEvent::Read { uuid, sender, .. } => {
-                if let Some(u) = uuid {
-                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
-                        let who = sender.clone().unwrap_or_else(|| "peer".into());
-                        if !m.read_by.contains(&who) {
-                            m.read_by.push(who);
-                        }
-                        return true;
-                    }
-                }
-                false
-            }
-            ReceivedEvent::Played { uuid, sender, .. } => {
-                if let Some(u) = uuid {
-                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
-                        let who = sender.clone().unwrap_or_else(|| "peer".into());
-                        if !m.played_by.contains(&who) {
-                            m.played_by.push(who);
-                        }
-                        return true;
-                    }
-                }
-                false
+                recipients.push(who);
+                true
             }
             _ => false,
         }
@@ -701,6 +752,77 @@ mod tests {
     use super::*;
     use crate::message_ops::{EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload};
     use crate::messages::{EventMeta, IMMessage};
+
+    #[test]
+    fn out_of_order_edits_keep_the_newest_text_and_allow_reverting() {
+        let mut message = StoredMessage::default();
+        let edit = |text: &str, timestamp_ns| StoredEdit {
+            text: text.into(),
+            timestamp_ns,
+            part_index: 0,
+        };
+        assert!(message.record_edit(edit("second", Some(2))));
+        assert!(message.record_edit(edit("first", Some(1))));
+        assert!(!message.record_edit(edit("first", Some(1))));
+        assert_eq!(message.text.as_deref(), Some("second"));
+        assert_eq!(message.edits[0].text, "first");
+        assert!(message.record_edit(edit("A", None)));
+        assert!(message.record_edit(edit("B", None)));
+        assert!(message.record_edit(edit("A", None)));
+        assert!(!message.record_edit(edit("A", None)));
+        assert_eq!(message.text.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn replay_preserves_mutations_and_pending_receipts_across_restart() {
+        let dir = std::env::temp_dir().join(format!("imsg-replay-{}", crate::messages::random_uuid().1));
+        let mut store = LocalStore::open(&dir).unwrap();
+        let sender = "mailto:alice@example.com".to_owned();
+        let msg = IMMessage::new_text("original", vec![sender.clone()], sender.clone());
+        let id = msg.id.clone();
+        let original = ReceivedEvent::Message {
+            msg, sender: sender.clone(), verified: Some(true), wants_delivered: true,
+        };
+        let meta = EventMeta {
+            sender: Some(sender.clone()), uuid: None, timestamp_ns: Some(42), verified: Some(true),
+        };
+        let receipt = ReceivedEvent::Read {
+            uuid: Some(id.to_lowercase()), sender: Some(sender.clone()), timestamp_ns: Some(43),
+        };
+        let edit = ReceivedEvent::Edit {
+            payload: EditPayload {
+                target_guid: id.clone(), new_text: "edited".into(), new_html: None, part_index: 0,
+            },
+            meta: meta.clone(),
+        };
+        store.apply_event(&receipt);
+        assert_eq!(store.message_count(), 0);
+        store.save().unwrap();
+        let mut store = LocalStore::open(&dir).unwrap();
+        store.apply_event(&original);
+        assert_eq!(store.get_message(&id).unwrap().read_by, vec![sender.clone()]);
+        store.apply_event(&edit);
+        store.apply_event(&edit);
+        assert_eq!(store.get_message(&id).unwrap().edits.len(), 1);
+        store.apply_event(&original);
+        let saved = store.get_message(&id).unwrap();
+        assert_eq!(saved.text.as_deref(), Some("edited"));
+        assert_eq!(saved.edits.len(), 1);
+        assert_eq!(saved.read_by, vec![sender]);
+        store.apply_event(&ReceivedEvent::Unsend {
+            payload: UnsendPayload { target_guid: id.clone(), part_index: 0 }, meta,
+        });
+        store.save().unwrap();
+        let mut store = LocalStore::open(&dir).unwrap();
+        store.apply_event(&original);
+        store.apply_event(&edit);
+        let saved = store.get_message(&id).unwrap();
+        assert!(saved.unsent);
+        assert!(saved.text.is_none());
+        assert_eq!(store.message_count(), 1);
+        assert_eq!(store.conversations()[0].unread_count, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn store_persists_events_deduplicates_and_sets_0700_0600() {

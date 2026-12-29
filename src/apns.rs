@@ -37,7 +37,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
@@ -2689,6 +2689,25 @@ pub fn parse_negotiated_alpn(alpn_bytes: Option<&[u8]>) -> Result<(String, usize
 // Courier & CourierLifecycle
 // ---------------------------------------------------------------------------
 
+// Reply waits share the socket with the event stream. Only fresh packets need
+// acknowledgements; deferred notifications stay in arrival order for the poller.
+fn route_reply(
+    deferred: &mut VecDeque<IncomingNotification>,
+    notification: IncomingNotification,
+    topic: &[u8],
+    matches: &impl Fn(&plist::Dictionary) -> bool,
+) -> Option<plist::Dictionary> {
+    if notification.topic_hash == topic {
+        if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&notification.payload) {
+            if matches(&dict) {
+                return Some(dict);
+            }
+        }
+    }
+    deferred.push_back(notification);
+    None
+}
+
 /// Live bidirectional TLS connection to Apple's APNs packed courier (`apsd`).
 pub struct Courier {
     stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
@@ -2696,6 +2715,7 @@ pub struct Courier {
     alpn: String,
     send_cache: SendCache,
     recv_cache: RecvCache,
+    pub(crate) deferred: VecDeque<IncomingNotification>,
     next_id: u32,
 }
 
@@ -2755,6 +2775,7 @@ impl Courier {
             alpn,
             send_cache: SendCache::new(0),
             recv_cache: RecvCache::new(recv_lim),
+            deferred: VecDeque::new(),
             next_id,
         };
 
@@ -2922,6 +2943,57 @@ impl Courier {
             (PackedKey::FieldId(4), PackedValue::Int(i64::from(msg_id))),
         ];
         self.send_packet(CMD_MESSAGE, &attrs)
+    }
+
+    fn read_acked_notification(&mut self, deadline: Instant) -> Result<Option<IncomingNotification>> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let Some(packet) = self.read_packet_timeout(remaining)? else {
+                return Ok(None);
+            };
+            if let Some(notification) = packet.as_notification() {
+                self.ack_notification(&notification.message_id)?;
+                return Ok(Some(notification));
+            }
+            if let Some((_, status)) = packet.as_ack() {
+                if status != 0 {
+                    return Err(IMessageError::Apns(format!(
+                        "APNs rejected outbound packet with ack status {status}"
+                    )));
+                }
+            } else if packet.command == CMD_KEEPALIVE {
+                self.send_packet(CMD_KEEPALIVE_ACK, &[])?;
+            }
+        }
+    }
+
+    pub(crate) fn next_acked_notification(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<IncomingNotification>> {
+        if let Some(notification) = self.deferred.pop_front() {
+            return Ok(Some(notification));
+        }
+        self.read_acked_notification(deadline)
+    }
+
+    pub(crate) fn wait_for_reply(
+        &mut self,
+        topic: &str,
+        timeout: Duration,
+        matches: impl Fn(&plist::Dictionary) -> bool,
+    ) -> Result<Option<plist::Dictionary>> {
+        let topic_hash = Sha1::digest(topic.as_bytes());
+        let deadline = Instant::now() + timeout;
+        while let Some(notification) = self.read_acked_notification(deadline)? {
+            if let Some(reply) = route_reply(&mut self.deferred, notification, &topic_hash, &matches) {
+                return Ok(Some(reply));
+            }
+        }
+        Ok(None)
     }
 
     /// Wait up to `timeout` for the next incoming `0x0A` Notification packet,
@@ -3225,6 +3297,34 @@ impl CourierLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_for_reply_defers_unrelated_notifications_in_order() {
+        let topic = b"test";
+        let mut inbox = VecDeque::new();
+        let matches = |d: &plist::Dictionary| {
+            d.get("U").and_then(plist::Value::as_data) == Some(&[7][..])
+        };
+        let packet = |topic: &[u8], id: u8| {
+            let mut d = plist::Dictionary::new();
+            d.insert("U".into(), plist::Value::Data(vec![id]));
+            let mut payload = Vec::new();
+            plist::to_writer_binary(&mut payload, &d).unwrap();
+            IncomingNotification {
+                topic_hash: topic.to_vec(),
+                payload,
+                token: vec![],
+                message_id: vec![id],
+            }
+        };
+        let incoming = [packet(topic, 1), packet(b"control", 7), packet(topic, 2)];
+        for n in &incoming {
+            assert!(route_reply(&mut inbox, n.clone(), topic, &matches).is_none());
+        }
+        let reply = route_reply(&mut inbox, packet(topic, 7), topic, &matches).unwrap();
+        assert!(matches(&reply));
+        assert_eq!(inbox, incoming);
+    }
 
     #[test]
     fn rsa_1024_keygen_serialization_and_signatures() {

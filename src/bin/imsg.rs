@@ -1392,6 +1392,8 @@ fn find_self_target<'a>(
 
 fn verify_self_published(dir: &Path, handle: &str, expected_token: &[u8]) -> Result<(usize, bool, bool)> {
     let mut bundle = open_courier_bundle(dir, handle)?;
+    let mut store = LocalStore::open(dir)?;
+    store.restore_messenger(&mut bundle.messenger)?;
     let signer = IdSigningKey::Rsa {
         key: &bundle.ids_key,
         cert_der: &bundle.ids_cert,
@@ -1399,6 +1401,7 @@ fn verify_self_published(dir: &Path, handle: &str, expected_token: &[u8]) -> Res
     let targets = bundle
         .messenger
         .query_devices(&[handle.to_string()], &signer)?;
+    bundle.finish(&mut store)?;
     let Some(self_target) = find_self_target(&targets, expected_token) else {
         return Err(IMessageError::Ids(format!(
             "routing verification failed: Apple returned {} device(s) for {handle}, \
@@ -1495,9 +1498,11 @@ fn cmd_verify(
         let mut confirmed = false;
         let mut received_back = false;
         for ev in &events {
+            store.apply_event(ev);
             print_received_event(ev);
             match ev {
-                ReceivedEvent::SendConfirm { status: 0, .. } => confirmed = true,
+                ReceivedEvent::SendConfirm { status: 0, uuid: Some(id) }
+                    if id.eq_ignore_ascii_case(&guid) => confirmed = true,
                 ReceivedEvent::Message { msg: m, .. } if m.text == probe_text => received_back = true,
                 _ => {}
             }
@@ -1913,6 +1918,25 @@ struct CourierBundle {
     ids_key: RsaPrivateKey,
 }
 
+impl CourierBundle {
+    // A one-shot command may exit without a listen loop. Process notifications
+    // deferred during lookups even when the caller requested no extra wait.
+    fn finish(&mut self, store: &mut LocalStore) -> Result<()> {
+        let signer = IdSigningKey::Rsa {
+            key: &self.ids_key,
+            cert_der: &self.ids_cert,
+        };
+        let events = self.messenger.poll_messages_with_signer(
+            Duration::ZERO, &HashMap::new(), Some(&signer),
+        )?;
+        for event in &events {
+            store.apply_event(event);
+        }
+        store.snapshot_messenger(&self.messenger)?;
+        store.save()
+    }
+}
+
 fn open_courier_bundle(dir: &Path, handle: &str) -> Result<CourierBundle> {
     let (push_cert, push_key, push_token, push_from_json) =
         if let Some(push) = PushIdentity::load_json(&dir.join("push_identity.json"))? {
@@ -2137,8 +2161,7 @@ fn cmd_courier_send_rich(
             print_received_event(ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2260,8 +2283,7 @@ fn cmd_courier_send_file(
             print_received_event(ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2312,8 +2334,7 @@ fn cmd_group_rename(
             print_received_event(&ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2370,8 +2391,7 @@ fn cmd_group_participants(
             print_received_event(&ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2475,8 +2495,7 @@ fn cmd_group_photo(
             print_received_event(&ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2524,8 +2543,7 @@ fn cmd_courier_receipt(
             print_received_event(&ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2533,6 +2551,7 @@ fn cmd_courier_query(dir: &Path, uri: &str) -> Result<()> {
     let handle = resolve_handle(dir)?;
     let mut store = LocalStore::open(dir)?;
     let mut bundle = open_courier_bundle(dir, &handle)?;
+    store.restore_messenger(&mut bundle.messenger)?;
     let signer = IdSigningKey::Rsa {
         key: &bundle.ids_key,
         cert_der: &bundle.ids_cert,
@@ -2545,7 +2564,7 @@ fn cmd_courier_query(dir: &Path, uri: &str) -> Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     store.cache_peer_targets(&targets, now_s);
-    store.save()?;
+    bundle.finish(&mut store)?;
     for t in &targets {
         println!(
             "{} | token={} | ngm={} | tetra={} | emoji_tapback={} | typing={} | balloons={}",
@@ -2574,8 +2593,7 @@ fn cmd_courier_edit(dir: &Path, uri: &str, guid: &str, text: &str) -> Result<()>
         .messenger
         .query_devices(&[uri.to_string(), handle], &signer)?;
     bundle.messenger.send_edit_plain(guid, 0, text, &targets)?;
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     println!("edited guid={guid}");
     Ok(())
 }
@@ -2593,8 +2611,7 @@ fn cmd_courier_unsend(dir: &Path, uri: &str, guid: &str) -> Result<()> {
         .messenger
         .query_devices(&[uri.to_string(), handle], &signer)?;
     bundle.messenger.retract(guid, &targets)?;
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     println!("unsent guid={guid}");
     Ok(())
 }
@@ -2654,8 +2671,7 @@ fn cmd_courier_react(
             print_received_event(&ev);
         }
     }
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     Ok(())
 }
 
@@ -2678,8 +2694,7 @@ fn cmd_courier_typing(dir: &Path, uri: &str, is_typing: bool) -> Result<()> {
         guid: None,
     };
     bundle.messenger.send_typing(&payload, &targets)?;
-    store.snapshot_messenger(&bundle.messenger)?;
-    store.save()?;
+    bundle.finish(&mut store)?;
     println!("typing={is_typing} sent to {uri}");
     Ok(())
 }

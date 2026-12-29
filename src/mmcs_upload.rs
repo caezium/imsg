@@ -23,7 +23,7 @@ use prost::Message;
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroize;
 
 /// Fixed MMCS chunk size: 5 MiB (`5 * 1024 * 1024` bytes).
@@ -330,48 +330,43 @@ fn await_courier_mmcs_reply(
     expected_cmd: i64,
     req_uuid: &[u8; 16],
 ) -> Result<plist::Dictionary> {
-    let deadline = Instant::now() + TOKEN_REPLY_TIMEOUT;
-    loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(IMessageError::Apns(format!(
-                "timed out waiting for APNs MMCS c={expected_cmd} reply"
-            )));
-        };
-        let Some(pkt) = courier.read_packet_timeout(remaining)? else {
-            return Err(IMessageError::Apns(format!(
-                "APNs courier timeout waiting for MMCS c={expected_cmd} reply"
-            )));
-        };
-        let Some(notif) = pkt.as_notification() else {
-            continue;
-        };
-        // Immediately acknowledge every incoming 0x0A notification per APNs spec.
-        let _ = courier.send_ack(&notif.message_id, 0);
+    let reply = courier.wait_for_reply(TOPIC_MADRID, TOKEN_REPLY_TIMEOUT, |d| {
+        d.get("c").and_then(plist::Value::as_signed_integer) == Some(expected_cmd)
+            && d.get("U").is_none_or(|id| id.as_data() == Some(&req_uuid[..]))
+    })?;
+    check_transfer_reply(expected_cmd, reply)
+}
 
-        let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-            continue;
-        };
-        let Some(dict) = val.into_dictionary() else {
-            continue;
-        };
-        let cmd = dict.get("c").and_then(plist::Value::as_signed_integer);
-        if cmd != Some(expected_cmd) {
-            continue;
-        }
-        if let Some(u) = dict.get("U").and_then(plist::Value::as_data) {
-            if u != req_uuid {
-                continue;
-            }
-        }
-        if let Some(status) = dict.get("s").and_then(plist::Value::as_signed_integer) {
-            if status != 0 {
-                return Err(IMessageError::Protocol(format!(
-                    "APNs MMCS c={expected_cmd} rejected with status={status}"
-                )));
-            }
-        }
-        return Ok(dict);
+pub(crate) fn wait_for_transfer_reply(
+    courier: &mut Courier,
+    expected_cmd: i64,
+    request_id: i32,
+    timeout: Duration,
+) -> Result<plist::Dictionary> {
+    let reply = courier.wait_for_reply(TOPIC_MADRID, timeout, |d| {
+        let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
+        d.get("i").and_then(plist::Value::as_signed_integer) == Some(i64::from(request_id))
+            && (cmd == Some(expected_cmd) || cmd == Some(255))
+    })?;
+    check_transfer_reply(expected_cmd, reply)
+}
+
+fn check_transfer_reply(
+    expected_cmd: i64,
+    reply: Option<plist::Dictionary>,
+) -> Result<plist::Dictionary> {
+    let reply = reply.ok_or_else(|| IMessageError::Apns(format!(
+        "timed out waiting for APNs MMCS c={expected_cmd} reply"
+    )))?;
+    let status = reply.get("s").and_then(plist::Value::as_signed_integer);
+    if reply.get("c").and_then(plist::Value::as_signed_integer) == Some(255)
+        || status.is_some_and(|s| s != 0)
+    {
+        return Err(IMessageError::Protocol(format!(
+            "APNs MMCS c={expected_cmd} rejected with status={status:?}"
+        )));
     }
+    Ok(reply)
 }
 
 /// Request an MMCS upload authorization (`mU`, `mO`, `mT`) over APNs Courier `c = 150`.
@@ -826,51 +821,7 @@ pub fn upload_attachment(
     let payload = encode_plist_dict(&dict)?;
     courier.send_message(TOPIC_MADRID, &payload, msg_id as u32)?;
 
-    let deadline = Instant::now() + TOKEN_REPLY_TIMEOUT;
-    let reply = loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(IMessageError::Apns(
-                "timed out waiting for APNs MMCS c=150 reply".into(),
-            ));
-        };
-        let Some(pkt) = courier.read_packet_timeout(remaining)? else {
-            return Err(IMessageError::Apns(
-                "APNs courier timeout waiting for MMCS c=150 reply".into(),
-            ));
-        };
-        let Some(notif) = pkt.as_notification() else {
-            continue;
-        };
-        let _ = courier.send_ack(&notif.message_id, 0);
-        let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-            continue;
-        };
-        let Some(d) = val.into_dictionary() else {
-            continue;
-        };
-        let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
-        let rid = d.get("i").and_then(plist::Value::as_signed_integer);
-        if rid != Some(msg_id as i64) {
-            continue;
-        }
-        if cmd == Some(255) {
-            let status = d.get("s").and_then(plist::Value::as_signed_integer);
-            return Err(IMessageError::Protocol(format!(
-                "APNs MMCS c=150 rejected with c=255 status={status:?}"
-            )));
-        }
-        if cmd != Some(150) {
-            continue;
-        }
-        if let Some(status) = d.get("s").and_then(plist::Value::as_signed_integer) {
-            if status != 0 {
-                return Err(IMessageError::Protocol(format!(
-                    "APNs MMCS c=150 rejected with status={status}"
-                )));
-            }
-        }
-        break d;
-    };
+    let reply = wait_for_transfer_reply(courier, 150, msg_id, TOKEN_REPLY_TIMEOUT)?;
 
     let domain = reply
         .get("mR")

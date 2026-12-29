@@ -2050,6 +2050,8 @@ pub struct Messenger {
     ec_send_counters: HashMap<Vec<u8>, u32>,
     ec_recv_windows: HashMap<Vec<u8>, RecvCounterWindow>,
     peer_cache: HashMap<Vec<u8>, DeviceTarget>,
+    // A later read or decode error must not discard events already acknowledged in this poll.
+    polled_events: Vec<ReceivedEvent>,
 }
 
 impl Messenger {
@@ -2074,6 +2076,7 @@ impl Messenger {
             ec_send_counters: HashMap::new(),
             ec_recv_windows: HashMap::new(),
             peer_cache: HashMap::new(),
+            polled_events: Vec::new(),
         })
     }
 
@@ -2096,7 +2099,8 @@ impl Messenger {
     /// when Apple rotated the push token (requiring IDS re-registration).
     pub fn reconnect(&mut self, lifecycle: &mut CourierLifecycle) -> Result<bool> {
         let prev_token = lifecycle.token().map(<[u8]>::to_vec);
-        let new_courier = lifecycle.connect()?;
+        let mut new_courier = lifecycle.connect()?;
+        new_courier.deferred = std::mem::take(&mut self.courier.deferred);
         let changed = prev_token.as_deref() != lifecycle.token();
         self.courier = new_courier;
         Ok(changed)
@@ -2162,55 +2166,25 @@ impl Messenger {
         let msg_id = self.courier.next_msg_id();
         self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
 
-        let madrid_hash = topic_sha1(TOPIC_MADRID);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
-                break;
-            };
-            if let Some((_ack_id, status)) = pkt.as_ack() {
-                if status != 0 {
-                    return Err(IMessageError::Apns(format!(
-                        "APNs rejected outbound packet with ack status {status}"
-                    )));
-                }
-                continue;
-            }
-            let Some(notif) = pkt.as_notification() else {
-                continue;
-            };
-            let _ = self.courier.send_ack(&notif.message_id, 0);
-            if notif.topic_hash != madrid_hash {
-                continue;
-            }
-            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-                continue;
-            };
-            let Some(dict) = val.as_dictionary() else {
-                continue;
-            };
-            if dict.get("U").and_then(plist::Value::as_data) != Some(&req_uuid[..]) {
-                continue;
-            }
-            let body = dict
-                .get("b")
-                .and_then(plist::Value::as_data)
-                .ok_or_else(|| IMessageError::Ids("id-query reply missing body 'b'".into()))?;
-            let raw = if body.starts_with(&[0x1f, 0x8b]) {
-                gzip_decompress(body)?
-            } else {
-                body.to_vec()
-            };
-            let targets = parse_id_query_response(&raw)?;
-            for t in &targets {
-                self.peer_cache.insert(t.push_token.clone(), t.clone());
-            }
-            return Ok(targets);
-        }
-        Err(IMessageError::Network(
+        let dict = self.courier.wait_for_reply(TOPIC_MADRID, Duration::from_secs(15), |d| {
+            is_query_reply(d, &req_uuid)
+        })?.ok_or_else(|| IMessageError::Network(
             "timed out waiting for c=96 id-query response".into(),
-        ))
+        ))?;
+        let body = dict
+            .get("b")
+            .and_then(plist::Value::as_data)
+            .ok_or_else(|| IMessageError::Ids("id-query reply missing body 'b'".into()))?;
+        let raw = if body.starts_with(&[0x1f, 0x8b]) {
+            gzip_decompress(body)?
+        } else {
+            body.to_vec()
+        };
+        let targets = parse_id_query_response(&raw)?;
+        for t in &targets {
+            self.peer_cache.insert(t.push_token.clone(), t.clone());
+        }
+        Ok(targets)
     }
 
     /// Seal and send an [`IMMessage`] (`c = 100`) to `targets`. Returns the message GUID.
@@ -2241,17 +2215,9 @@ impl Messenger {
         let targets = self.query_devices(&uris, signer)?;
         let guid = self.send_message_to_devices(msg, &targets)?;
 
-        let known = HashMap::new();
-        let events = self.poll_messages_with_signer(wait, &known, Some(signer))?;
-        let needs_retry = events.iter().any(|ev| {
-            matches!(
-                ev,
-                ReceivedEvent::SendConfirm {
-                    status: 5032,
-                    ..
-                }
-            )
-        });
+        let needs_retry = self.courier.wait_for_reply(TOPIC_MADRID, wait, |d| {
+            is_retry_confirmation(d, &guid)
+        })?.is_some();
         if needs_retry {
             // Drop cached Tetra sessions for these targets so fresh initiations
             // seal against any rotated peer prekeys.
@@ -2374,75 +2340,19 @@ impl Messenger {
         self.courier
             .send_message(TOPIC_MADRID, &req, req_id as u32)?;
 
-        let madrid_hash = topic_sha1(TOPIC_MADRID);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut auth_token: Option<String> = None;
-        let mut inline_cb: Option<Vec<u8>> = None;
-        let mut requestor_id: Option<String> = None;
-
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
-                break;
-            };
-            if let Some((_ack_id, status)) = pkt.as_ack() {
-                if status != 0 {
-                    return Err(IMessageError::Apns(format!(
-                        "APNs rejected outbound packet with ack status {status}"
-                    )));
-                }
-                continue;
-            }
-            let Some(notif) = pkt.as_notification() else {
-                continue;
-            };
-            let _ = self.courier.send_ack(&notif.message_id, 0);
-            if notif.topic_hash != madrid_hash {
-                continue;
-            }
-            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-                continue;
-            };
-            let Some(d) = val.as_dictionary() else {
-                continue;
-            };
-            let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
-            let rid = d.get("i").and_then(plist::Value::as_signed_integer);
-            if rid != Some(i64::from(req_id)) {
-                continue;
-            }
-            if cmd == Some(255) {
-                let status = d.get("s").and_then(plist::Value::as_signed_integer);
-                return Err(IMessageError::Protocol(format!(
-                    "MMCS c=151 rejected with c=255 status={status:?}"
-                )));
-            }
-            if cmd != Some(151) {
-                continue;
-            }
-            if let Some(status) = d.get("s").and_then(plist::Value::as_signed_integer) {
-                if status != 0 {
-                    return Err(IMessageError::Protocol(format!(
-                        "MMCS c=151 download auth failed with status={status}"
-                    )));
-                }
-            }
-            auth_token = d
-                .get("mA")
-                .or_else(|| d.get("mT"))
-                .and_then(plist::Value::as_string)
-                .map(str::to_owned);
-            inline_cb = d.get("cB").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
-            requestor_id = d
-                .get("mU")
-                .and_then(plist::Value::as_string)
-                .map(str::to_owned);
-            break;
-        }
+        let d = crate::mmcs_upload::wait_for_transfer_reply(
+            &mut self.courier, 151, req_id, Duration::from_secs(20),
+        )?;
+        let auth_token = d.get("mA")
+            .or_else(|| d.get("mT"))
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let inline_cb = d.get("cB").and_then(plist::Value::as_data);
+        let requestor_id = d.get("mU").and_then(plist::Value::as_string);
 
         let agent = crate::mmcs::mmcs_agent();
         let pt = if let Some(cb) = inline_cb {
-            let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
+            let auth_resp = prost::Message::decode(cb).map_err(|e| {
                 IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
             })?;
             crate::mmcs::download_attachment_from_response(
@@ -2455,7 +2365,7 @@ impl Messenger {
             let token = auth_token.ok_or_else(|| {
                 IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
             })?;
-            let owner = requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
+            let owner = requestor_id.unwrap_or(&att.mmcs_owner);
             crate::mmcs::download_attachment(
                 &agent,
                 mmcs_cfg,
@@ -2645,33 +2555,11 @@ impl Messenger {
         let madrid_hash = topic_sha1(TOPIC_MADRID);
         let private_ids_hash = topic_sha1(TOPIC_PRIVATE_IDS);
         let deadline = Instant::now() + timeout;
-        let mut events = Vec::new();
 
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
-                break;
-            };
-            if let Some((_ack_id, status)) = pkt.as_ack() {
-                if status != 0 {
-                    return Err(IMessageError::Apns(format!(
-                        "APNs rejected outbound packet with ack status {status}"
-                    )));
-                }
-                continue;
-            }
-            let Some(notif) = pkt.as_notification() else {
-                continue;
-            };
-            // Immediately acknowledge every 0x0A notification to prevent redelivery/disconnect.
-            let _ = self.courier.send_ack(&notif.message_id, 0);
-
+        while let Some(notif) = self.courier.next_acked_notification(deadline)? {
             if notif.topic_hash == private_ids_hash {
                 if let Some(ev) = parse_private_ids_control(&notif.payload) {
-                    events.push(ev);
+                    self.polled_events.push(ev);
                 }
                 continue;
             }
@@ -2679,10 +2567,10 @@ impl Messenger {
                 continue;
             }
             if let Some(ev) = self.handle_madrid_payload(&notif.payload, signer)? {
-                events.push(ev);
+                self.polled_events.push(ev);
             }
         }
-        Ok(events)
+        Ok(std::mem::take(&mut self.polled_events))
     }
 
     // -----------------------------------------------------------------------
@@ -3288,6 +3176,21 @@ impl Messenger {
 // Helpers for c=96 id-query signing, parsing, private IDS control, MMCS
 // ---------------------------------------------------------------------------
 
+fn is_query_reply(d: &plist::Dictionary, request_id: &[u8]) -> bool {
+    d.get("U").and_then(plist::Value::as_data) == Some(request_id)
+        && d.get("c").is_none_or(|cmd| cmd.as_signed_integer() == Some(96))
+}
+
+fn is_retry_confirmation(d: &plist::Dictionary, guid: &str) -> bool {
+    d.get("c").and_then(plist::Value::as_signed_integer) == Some(255)
+        && d.get("s").and_then(plist::Value::as_signed_integer) == Some(5032)
+        && d.get("U").is_some_and(|id| match id {
+            plist::Value::Data(bytes) => uuid_string(bytes).eq_ignore_ascii_case(guid),
+            plist::Value::String(value) => value.eq_ignore_ascii_case(guid),
+            _ => false,
+        })
+}
+
 fn topic_sha1(topic: &str) -> Vec<u8> {
     Sha1::digest(topic.as_bytes()).to_vec()
 }
@@ -3581,6 +3484,35 @@ fn validate_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_matches_only_its_own_reply() {
+        let mut d = plist::Dictionary::new();
+        let id = random_uuid().0;
+        d.insert("U".into(), plist::Value::Data(id.to_vec()));
+        assert!(is_query_reply(&d, &id));
+        d.insert("c".into(), 100i64.into());
+        assert!(!is_query_reply(&d, &id));
+        d.insert("c".into(), 96i64.into());
+        assert!(!is_query_reply(&d, &random_uuid().0));
+        assert!(is_query_reply(&d, &id));
+    }
+
+    #[test]
+    fn retry_requires_a_stale_confirmation_for_this_message() {
+        let (bytes, guid) = random_uuid();
+        let mut d = plist::Dictionary::new();
+        d.insert("c".into(), 255i64.into());
+        d.insert("s".into(), 5032i64.into());
+        assert!(!is_retry_confirmation(&d, &guid));
+        d.insert("U".into(), plist::Value::Data(bytes.to_vec()));
+        assert!(!is_retry_confirmation(&d, &random_uuid().1));
+        assert!(is_retry_confirmation(&d, &guid));
+        d.insert("U".into(), guid.to_lowercase().into());
+        assert!(is_retry_confirmation(&d, &guid));
+        d.insert("s".into(), 0i64.into());
+        assert!(!is_retry_confirmation(&d, &guid));
+    }
 
     #[test]
     fn bplist_roundtrip_all_types() {
